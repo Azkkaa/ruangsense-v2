@@ -1,4 +1,10 @@
 import 'dotenv/config'
+import crypto from 'crypto'
+
+if (!globalThis.crypto) {
+  globalThis.crypto = crypto
+}
+
 import http from 'http'
 import app from './src/app.js'
 import connectDB from './src/config/db.js'

@@ -1,26 +1,22 @@
-import Device from '../models/Device.js';
+import { pool } from '../config/db.js';
 
 const thresholdCache = new Map();
-const TTL_MS = 10 * 60 * 1000; // 10 minutes TTL
+const TTL_MS = 10 * 60 * 1000;
 
-/**
- * Get device threshold from in-memory cache, querying DB only on cache miss or expiration
- * @param {string} deviceId
- * @returns {Promise<{ threshold_temp: number, threshold_gas: number }>}
- */
 export const getDeviceThresholdCached = async (deviceId) => {
   const cached = thresholdCache.get(deviceId);
   const now = Date.now();
 
-  if (cached && (now - cached.cachedAt < TTL_MS)) {
+  if (cached && now - cached.cachedAt < TTL_MS) {
     return cached.data;
   }
 
   try {
-    const device = await Device.findOne(
-      { device_id: deviceId },
-      { threshold_gas: 1, threshold_temp: 1, _id: 0 }
+    const { rows } = await pool.query(
+      'SELECT threshold_gas, threshold_temp FROM devices WHERE device_id = $1 LIMIT 1',
+      [deviceId]
     );
+    const device = rows[0];
 
     const data = {
       threshold_temp: device?.threshold_temp ?? 34,
@@ -31,18 +27,11 @@ export const getDeviceThresholdCached = async (deviceId) => {
     return data;
   } catch (err) {
     console.error(`[ThresholdCache] Error fetching threshold for device ${deviceId}:`, err.message);
-    if (cached) {
-      return cached.data;
-    }
+    if (cached) return cached.data;
     return { threshold_temp: 34, threshold_gas: 10 };
   }
 };
 
-/**
- * Update device threshold in cache directly
- * @param {string} deviceId
- * @param {Partial<{ threshold_temp: number, threshold_gas: number }>} newThresholds
- */
 export const updateDeviceThresholdCache = (deviceId, newThresholds = {}) => {
   if (!deviceId || !newThresholds) return;
   const existing = thresholdCache.get(deviceId)?.data || { threshold_temp: 34, threshold_gas: 10 };
@@ -60,21 +49,17 @@ export const updateDeviceThresholdCache = (deviceId, newThresholds = {}) => {
   console.log(`[ThresholdCache] Cache updated for device ${deviceId}:`, updatedData);
 };
 
-/**
- * Invalidate device threshold cache entry
- * @param {string} deviceId
- */
 export const invalidateDeviceThresholdCache = (deviceId) => {
   thresholdCache.delete(deviceId);
 };
 
-/**
- * Preload all device thresholds from database into cache on startup
- */
 export const warmUpThresholdCache = async () => {
   try {
-    const devices = await Device.find({}, { device_id: 1, threshold_gas: 1, threshold_temp: 1, _id: 0 });
+    const { rows: devices } = await pool.query(
+      'SELECT device_id, threshold_gas, threshold_temp FROM devices'
+    );
     const now = Date.now();
+
     for (const dev of devices) {
       if (dev.device_id) {
         thresholdCache.set(dev.device_id, {
@@ -88,6 +73,6 @@ export const warmUpThresholdCache = async () => {
     }
     console.log(`[ThresholdCache] Cache warmed up: ${devices.length} devices preloaded.`);
   } catch (err) {
-    console.error("[ThresholdCache] Failed to warm up threshold cache:", err.message);
+    console.error('[ThresholdCache] Failed to warm up threshold cache:', err.message);
   }
 };

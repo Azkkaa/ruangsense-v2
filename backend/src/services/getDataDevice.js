@@ -1,60 +1,53 @@
-import Device from '../models/Device.js';
-import SensorLog from '../models/SensorLog.js';
-import UserDevice from '../models/UserDevice.js';
-import { emojiStatusCondition, formatDateTime, formatAndMaskResponse } from '../utils/helper.js';
+import { pool } from '../config/db.js';
+import { emojiStatusCondition, formatDateTime } from '../utils/helper.js';
 
-/**
- * Getting Device Status Directly from DB
- *
- * @async
- * @param {string} deviceId 
- * @returns {string} 
- */
 export const getDeviceStatus = async (deviceId) => {
   try {
-    console.log("Fetching status from DB for device:", deviceId);
+    console.log('Fetching status from DB for device:', deviceId);
 
-    const device = await Device.findOne({ device_id: deviceId });
+    const { rows: deviceRows } = await pool.query(
+      'SELECT status, last_seen FROM devices WHERE device_id = $1 LIMIT 1',
+      [deviceId]
+    );
+    const device = deviceRows[0];
 
     if (!device) {
       return `❌ Device dengan ID *${deviceId}* tidak ditemukan!`;
     }
 
-    const [logs, userDevice] = await Promise.all([
-      SensorLog.find({ device_id: deviceId })
-        .sort({ createdAt: -1 })
-        .limit(10),
-      UserDevice.findOne({ device_id: deviceId }).select('whatsapp_number')
-    ]);
+    const { rows: logs } = await pool.query(
+      `SELECT temp, humid, gas
+       FROM sensor_logs
+       WHERE device_id = $1
+       ORDER BY created_at DESC
+       LIMIT 10`,
+      [deviceId]
+    );
 
     const isOnline = device.status;
-    const lastSeenData = device.status ? null : device.last_seen;
+    const lastSeenData = isOnline ? null : device.last_seen;
 
-    // 1. Validation if logs empty
-    if (!logs || logs.length === 0) {
+    if (logs.length === 0) {
       return `🔌 *Status Device:* ${isOnline ? '🟢 Online' : '🔴 Offline'}\n\n📊 *Data Sensor:* Data log masih kosong. Tunggu beberapa saat atau periksakan device anda.`;
     }
 
-    // 2. Counting on sensor value
     let tempValue = 0;
     let humidValue = 0;
     let gasValue = 0;
 
-    logs.forEach(log => {
-      tempValue += log.temp || 0;
-      humidValue += log.humid || 0;
-      gasValue += log.gas || 0;
+    logs.forEach((log) => {
+      tempValue += Number(log.temp) || 0;
+      humidValue += Number(log.humid) || 0;
+      gasValue += Number(log.gas) || 0;
     });
 
     const dataAmount = logs.length;
     const tempAverage = (tempValue / dataAmount).toFixed(1);
     const humidAverage = (humidValue / dataAmount).toFixed(1);
     const gasAverage = (gasValue / dataAmount).toFixed(1);
-
-    // 4. Susun teks laporan untuk WhatsApp
     const status = isOnline ? '🟢 Online' : '🔴 Offline';
 
-    const messageResponse = `
+    return `
 *📱 STATUS DEVICE*
 ━━━━━━━━━━━━━━━━━━
 
@@ -68,44 +61,40 @@ export const getDeviceStatus = async (deviceId) => {
 
 _(Data ini dihitung berdasarkan rata-rata 10 riwayat sensor terbaru)_
     `.trim();
-
-    return messageResponse;
-
   } catch (err) {
-    console.error("[getDeviceStatus Refactor Error]:", err.message);
-    return "❌ Gagal memuat status device dari database. Silakan coba beberapa saat lagi.";
+    console.error('[getDeviceStatus Error]:', err.message);
+    return '❌ Gagal memuat status device dari database. Silakan coba beberapa saat lagi.';
   }
-}
+};
 
 export const handleMonitoring = async (command, deviceId) => {
   try {
     const typeMeaning = {
-      'suhu': 'temp',
-      'kelembapan': 'humid',
-      'gas': 'gas'
+      suhu: 'temp',
+      kelembapan: 'humid',
+      gas: 'gas'
     };
 
-    const typeOriginal = typeMeaning[command];
-    if (!typeOriginal) {
-      return "❌ Perintah tidak valid!";
+    const col = typeMeaning[command];
+    if (!col) {
+      return '❌ Perintah tidak valid!';
     }
 
-    let projection = {};
-    projection[typeOriginal] = 1;
-    projection[`${typeOriginal}_status`] = 1;
-    projection['createdAt'] = 1;
+    const { rows: logs } = await pool.query(
+      `SELECT ${col}, ${col}_status, created_at AS "createdAt"
+       FROM sensor_logs
+       WHERE device_id = $1
+       ORDER BY created_at DESC
+       LIMIT 20`,
+      [deviceId]
+    );
 
-    const logs = await SensorLog.find(
-      { device_id: deviceId },
-      projection
-    ).sort({ createdAt: -1 }).limit(20);
-
-    if (!logs || logs.length === 0) {
-      return "📊 *Data Sensor:* Data log masih kosong. Tunggu beberapa saat atau periksakan device anda.";
+    if (logs.length === 0) {
+      return '📊 *Data Sensor:* Data log masih kosong. Tunggu beberapa saat atau periksakan device anda.';
     }
 
     const dataAmount = logs.length;
-    const total = logs.reduce((sum, log) => sum + (log[typeOriginal] || 0), 0);
+    const total = logs.reduce((sum, log) => sum + (Number(log[col]) || 0), 0);
     const average = (total / dataAmount).toFixed(2);
 
     let emoji = '';
@@ -114,18 +103,9 @@ export const handleMonitoring = async (command, deviceId) => {
     if (command === 'kelembapan') { emoji = '💧'; unit = '%'; }
     if (command === 'gas') { emoji = '💨'; unit = ' PPM'; }
 
-    const status = logs[0][`${typeOriginal}_status`] || 'undefined';
-    const emojiStatus = emojiStatusCondition(typeOriginal, status);
-
-    const lastLogDate = new Date(logs[0].createdAt);
-    const day = String(lastLogDate.getDate()).padStart(2, '0');
-    const month = String(lastLogDate.getMonth() + 1).padStart(2, '0'); // Month berkisar 0-11
-    const year = lastLogDate.getFullYear();
-    const hours = String(lastLogDate.getHours()).padStart(2, '0');
-    const minutes = String(lastLogDate.getMinutes()).padStart(2, '0');
-    const seconds = String(lastLogDate.getSeconds()).padStart(2, '0');
-
-    const formattedTime = `${day}/${month}/${year} ${hours}:${minutes}:${seconds}`;
+    const status = logs[0][`${col}_status`] || 'undefined';
+    const emojiStatus = emojiStatusCondition(col, status);
+    const formattedTime = formatDateTime(logs[0].createdAt);
 
     return `
 ${emoji} *Monitoring ${command.toUpperCase()}* ${emoji}
@@ -134,14 +114,13 @@ ${emoji} *Monitoring ${command.toUpperCase()}* ${emoji}
 
 *📌 Kondisi Terakhir (Terbaru):*
 📅 Waktu         : ${formattedTime}
-✅ Nilai Terakhir: ${logs[0][typeOriginal]} ${unit}
+✅ Nilai Terakhir: ${logs[0][col]} ${unit}
 ${emojiStatus} Status        : *${status.toUpperCase()}*
 
 📈 *Analisis Rata-Rata:* *${average}${unit}*
     `.trim();
-    
   } catch (err) {
-    console.error("[handleMonitoring Refactor Error]:", err.message);
-    return "❌ Gagal mengambil data sensor dari database. Silakan coba beberapa saat lagi.";
+    console.error('[handleMonitoring Error]:', err.message);
+    return '❌ Gagal mengambil data sensor dari database. Silakan coba beberapa saat lagi.';
   }
-}
+};

@@ -1,4 +1,4 @@
-import UserDevice from '../models/UserDevice.js';
+import { pool } from '../config/db.js';
 
 export const createWhatsappUserDevice = async (req, res) => {
   try {
@@ -7,7 +7,6 @@ export const createWhatsappUserDevice = async (req, res) => {
     const deviceId = String(req.body.device_id || '').trim();
 
     const invalidValues = ['[object Object]', 'undefined', 'null', ''];
-
     if (
       invalidValues.includes(whatsappChatId) ||
       invalidValues.includes(whatsappNumber) ||
@@ -19,25 +18,32 @@ export const createWhatsappUserDevice = async (req, res) => {
       });
     }
 
-    // If this user had a different device previously, delete that old record
-    await UserDevice.deleteMany({
-      whatsapp_chat_id: whatsappChatId,
-      device_id: { $ne: deviceId }
-    });
-
-    const updatedPairing = await UserDevice.findOneAndUpdate(
-      { device_id: deviceId },
-      {
-        whatsapp_chat_id: whatsappChatId,
-        whatsapp_number: whatsappNumber,
-        device_id: deviceId
-      },
-      {
-        new: true,
-        upsert: true,
-        runValidators: true
-      }
-    );
+    const dbClient = await pool.connect();
+    let updatedPairing;
+    try {
+      await dbClient.query('BEGIN');
+      await dbClient.query(
+        'DELETE FROM user_devices WHERE whatsapp_chat_id = $1 AND device_id <> $2',
+        [whatsappChatId, deviceId]
+      );
+      const { rows } = await dbClient.query(
+        `INSERT INTO user_devices (device_id, whatsapp_chat_id, whatsapp_number)
+         VALUES ($1, $2, $3)
+         ON CONFLICT (device_id) DO UPDATE SET
+           whatsapp_chat_id = EXCLUDED.whatsapp_chat_id,
+           whatsapp_number = EXCLUDED.whatsapp_number,
+           updated_at = NOW()
+         RETURNING id, device_id, whatsapp_chat_id, whatsapp_number, created_at AS "createdAt", updated_at AS "updatedAt"`,
+        [deviceId, whatsappChatId, whatsappNumber]
+      );
+      await dbClient.query('COMMIT');
+      updatedPairing = rows[0];
+    } catch (dbErr) {
+      await dbClient.query('ROLLBACK');
+      throw dbErr;
+    } finally {
+      dbClient.release();
+    }
 
     return res.status(200).json({
       success: true,
@@ -55,11 +61,13 @@ export const createWhatsappUserDevice = async (req, res) => {
 
 export const getAllWhatsappUserDevices = async (req, res) => {
   try {
-    const pairings = await UserDevice.find({}, { whatsapp_number: 1, whatsapp_chat_id: 1, device_id: 1, _id: 0 });
+    const { rows: pairings } = await pool.query(
+      'SELECT whatsapp_number, whatsapp_chat_id, device_id FROM user_devices'
+    );
 
     return res.status(200).json({
       success: true,
-      pairings: pairings
+      pairings
     });
   } catch (err) {
     return res.status(500).json({

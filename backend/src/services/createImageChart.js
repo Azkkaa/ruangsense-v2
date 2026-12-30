@@ -1,103 +1,66 @@
 import { ChartJSNodeCanvas } from 'chartjs-node-canvas';
 import whatsappWeb from 'whatsapp-web.js';
-import SensorLog from '../models/SensorLog.js'; // 1. Import model langsung di sini
+import { pool } from '../config/db.js';
 
-const width = 800; 
-const height = 500;
 const { MessageMedia } = whatsappWeb;
-const chartJSNodeCanvas = new ChartJSNodeCanvas({ width, height });
+const chartJSNodeCanvas = new ChartJSNodeCanvas({ width: 800, height: 500 });
+
+const getBucketExpr = (interval) => {
+  if (interval === '6h') {
+    return "date_trunc('hour', created_at) - ((EXTRACT(HOUR FROM created_at)::int % 6) * INTERVAL '1 hour')";
+  }
+  if (interval === '1d') {
+    return "date_trunc('day', created_at)";
+  }
+  return "date_trunc('hour', created_at)";
+};
 
 export const handleCombineChart = async (deviceId, totalDays, interval) => {
   try {
     const totalDaysParsed = parseInt(totalDays, 10) || 1;
-
     const startDate = new Date();
     startDate.setDate(startDate.getDate() - totalDaysParsed);
 
-    let groupFormat = {};
+    const bucketExpr = getBucketExpr(interval);
+    const { rows: logs } = await pool.query(
+      `SELECT
+         ${bucketExpr} AS "sampleDate",
+         AVG(temp)::float AS "avgTemp",
+         AVG(humid)::float AS "avgHumid",
+         AVG(gas)::float AS "avgGas"
+       FROM sensor_logs
+       WHERE device_id = $1 AND created_at >= $2
+       GROUP BY 1
+       ORDER BY "sampleDate" ASC
+       LIMIT 100`,
+      [deviceId, startDate]
+    );
 
-    if (interval === '1h') {
-      groupFormat = {
-        year: { $year: '$createdAt' },
-        month: { $month: '$createdAt' },
-        day: { $dayOfMonth: '$createdAt' },
-        hour: { $hour: '$createdAt' }
-      };
-    } else if (interval === '6h') {
-      groupFormat = {
-        year: { $year: '$createdAt' },
-        month: { $month: '$createdAt' },
-        day: { $dayOfMonth: '$createdAt' },
-        hourBlock: {
-          $subtract: [
-            { $hour: '$createdAt' },
-            { $mod: [{ $hour: '$createdAt' }, 6] }
-          ]
-        }
-      };
-    } else if (interval === '1d') {
-      groupFormat = {
-        year: { $year: '$createdAt' },
-        month: { $month: '$createdAt' },
-        day: { $dayOfMonth: '$createdAt' }
-      };
+    if (logs.length === 0) {
+      return '❌ Data log kosong untuk rentang waktu tersebut, tidak bisa membuat grafik.';
     }
 
-    const logs = await SensorLog.aggregate([
-      {
-        $match: {
-          device_id: deviceId,
-          createdAt: { $gte: startDate }
-        }
-      },
-      {
-        $group: {
-          _id: groupFormat,
-          avgTemp: { $avg: '$temp' },
-          avgHumid: { $avg: '$humid' },
-          avgGas: { $avg: '$gas' },
-          sampleDate: { $first: '$createdAt' }
-        }
-      },
-      {
-        $sort: { sampleDate: 1 }
-      },
-      {
-        $limit: 100
-      }
-    ]);
-
-    if (!logs || logs.length === 0) {
-      return "❌ Data log kosong untuk rentang waktu tersebut, tidak bisa membuat grafik.";
-    }
-
-    // 2. Adaptive X-Axis Label Format
-    const labelsWaktu = logs.map(log => {
+    const labelsWaktu = logs.map((log) => {
       const tgl = new Date(log.sampleDate);
-      
       const jam = String(tgl.getHours()).padStart(2, '0');
       const menit = String(tgl.getMinutes()).padStart(2, '0');
-      
-      if (interval === '1h') {
-        return `${jam}:${menit}`;
-      } 
-      
-      const opsiTanggal = { day: 'numeric', month: 'short', timeZone: 'Asia/Jakarta' };
-      const formatTanggal = tgl.toLocaleDateString('id-ID', opsiTanggal);
-      
-      if (interval === '6h') {
-        return `${formatTanggal} ${jam}:00`;
-      }
 
+      if (interval === '1h') return `${jam}:${menit}`;
+
+      const formatTanggal = tgl.toLocaleDateString('id-ID', {
+        day: 'numeric',
+        month: 'short',
+        timeZone: 'Asia/Jakarta'
+      });
+
+      if (interval === '6h') return `${formatTanggal} ${jam}:00`;
       return formatTanggal;
     });
 
-    // 3. Extract Sensor Mean Values ​​dari Array Aggregation
-    const dataSuhu = logs.map(log => log.avgTemp !== null && log.avgTemp !== undefined ? log.avgTemp.toFixed(1) : null);
-    const dataKelembapan = logs.map(log => log.avgHumid !== null && log.avgHumid !== undefined ? log.avgHumid.toFixed(1) : null);
-    const dataGas = logs.map(log => log.avgGas !== null && log.avgGas !== undefined ? Math.round(log.avgGas) : null);
+    const dataSuhu = logs.map((log) => (log.avgTemp != null ? Number(log.avgTemp).toFixed(1) : null));
+    const dataKelembapan = logs.map((log) => (log.avgHumid != null ? Number(log.avgHumid).toFixed(1) : null));
+    const dataGas = logs.map((log) => (log.avgGas != null ? Math.round(Number(log.avgGas)) : null));
 
-    // 4. Configuration Chart.js
     const configuration = {
       type: 'line',
       data: {
@@ -159,24 +122,19 @@ export const handleCombineChart = async (deviceId, totalDays, interval) => {
       }
     };
 
-    // 5. Render Chart to Image Buffer (PNG)
     const imageBuffer = await chartJSNodeCanvas.renderToBuffer(configuration);
-
-    // 6. Convert Buffer to WhatsApp Media object
     const media = new MessageMedia('image/png', imageBuffer.toString('base64'), 'grafik-monitoring.png');
 
-    // 7. WA caption text
     let infoRentang = `${totalDaysParsed} Hari Terakhir`;
     if (totalDaysParsed % 30 === 0) infoRentang = `${totalDaysParsed / 30} Bulan Terakhir`;
     if (totalDaysParsed % 7 === 0 && totalDaysParsed < 30) infoRentang = `${totalDaysParsed / 7} Minggu Terakhir`;
 
     return {
-      media: media,
+      media,
       caption: `📊 *Grafik Analisis Multivariabel*\n━━━━━━━━━━━━━━━━━━\n🆔 ID Device : *${deviceId}*\n📅 Periode    : *${infoRentang}*\n📈 Kompresi   : Rata-rata per *${interval === '1h' ? 'Jam' : interval === '6h' ? '6 Jam' : 'Hari'}*`
     };
-
   } catch (err) {
-    console.error("[handleCombineChart Error]:", err.message);
-    return "❌ Gagal memproses grafik langsung dari database. Silakan coba beberapa saat lagi.";
+    console.error('[handleCombineChart Error]:', err.message);
+    return '❌ Gagal memproses grafik langsung dari database. Silakan coba beberapa saat lagi.';
   }
 };

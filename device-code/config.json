@@ -1,0 +1,7 @@
+{
+    "WIFI_SSID": "",
+    "WIFI_PASSWORD": "",
+    "THRESHOLD_GAS": 10,
+    "THRESHOLD_TEMP": 34,
+    "BUZZER_ALARM_ON": true
+}
