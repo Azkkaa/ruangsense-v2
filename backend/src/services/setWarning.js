@@ -42,16 +42,20 @@ export const setThresholdDevice = async (deviceId, choice, valueInput, mqttClien
   let cachePatch = null;
 
   if (choice === 'temp' || choice === 'suhu') {
-    const tempValue = parseInt(valueInput, 10);
-    if (isNaN(tempValue)) return { success: false, message: '❌ Nilai suhu harus berupa angka murni!' };
+    const tempValue = Number(valueInput);
+    if (!Number.isFinite(tempValue) || tempValue < -20 || tempValue > 100) {
+      return { success: false, message: '❌ Nilai suhu harus berupa angka antara -20 sampai 100!' };
+    }
     column = 'threshold_temp';
     dbValue = tempValue;
     payload.THRESHOLD_TEMP = tempValue;
     mqttPayload.THRESHOLD_TEMP = tempValue;
     cachePatch = { threshold_temp: tempValue };
   } else if (choice === 'gas') {
-    const gasValue = parseInt(valueInput, 10);
-    if (isNaN(gasValue)) return { success: false, message: '❌ Nilai gas harus berupa angka murni!' };
+    const gasValue = Number(valueInput);
+    if (!Number.isFinite(gasValue) || gasValue < 0) {
+      return { success: false, message: '❌ Nilai gas harus berupa angka >= 0!' };
+    }
     column = 'threshold_gas';
     dbValue = gasValue;
     payload.THRESHOLD_GAS = gasValue;
@@ -84,7 +88,6 @@ export const setThresholdDevice = async (deviceId, choice, valueInput, mqttClien
     if (mqttClient && typeof mqttClient.publish === 'function') {
       const topic = `ruangsense-v2/device/${deviceId}/command`;
       mqttClient.publish(topic, JSON.stringify(mqttPayload), { qos: 1 });
-      console.log(`[WhatsApp -> DB -> MQTT] Berhasil sinkronisasi konfigurasi ke topik: ${topic}`);
     }
 
     const targetConfigName = choice === 'gas' ? 'THRESHOLD_GAS' : (choice === 'buzzer' ? 'BUZZER_ALARM_ON' : 'THRESHOLD_TEMP');

@@ -3,22 +3,9 @@ import { extractPhoneNumber } from '../utils/helper.js';
 
 export const deviceCache = {};
 
-export const setUserDeviceId = async (client, whatsappChatId, deviceId) => {
+export const setUserDeviceId = async (whatsappChatId, deviceId, phoneJid = whatsappChatId) => {
   try {
-    let finalChatId = whatsappChatId;
-
-    if (whatsappChatId.includes('@lid')) {
-      try {
-        const contact = await client.getContactById(whatsappChatId);
-        if (contact && contact.id._serialized) {
-          finalChatId = contact.id._serialized;
-        }
-      } catch (err) {
-        console.warn('[SetUserDeviceId] Gagal mengonversi @lid ke @c.us, menggunakan ID asli.');
-      }
-    }
-
-    const whatsappNumber = extractPhoneNumber(finalChatId);
+    const whatsappNumber = extractPhoneNumber(phoneJid || whatsappChatId);
     const targetChatId = String(whatsappChatId || '').trim();
     const targetNumber = String(whatsappNumber || '').trim();
     const targetDeviceId = String(deviceId || '').trim();

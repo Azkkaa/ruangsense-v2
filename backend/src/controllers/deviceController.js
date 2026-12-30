@@ -1,5 +1,6 @@
 import { pool } from '../config/db.js';
-import { formatAndMaskResponse } from '../utils/helper.js';
+import { formatAndMaskResponse, validateDeviceConfigPayload } from '../utils/helper.js';
+import { logTraffic } from '../utils/logger.js';
 import { updateDeviceThresholdCache } from '../services/deviceCacheService.js';
 
 const DEVICE_COLUMNS = `
@@ -119,37 +120,43 @@ export const getDeviceId = async (req, res) => {
   }
 };
 
+const buildConfigUpdate = ({ THRESHOLD_TEMP, THRESHOLD_GAS, BUZZER_ALARM_ON }) => {
+  const fields = [];
+  const values = [];
+  const mqttPayload = {};
+
+  if (THRESHOLD_TEMP !== undefined) {
+    values.push(THRESHOLD_TEMP);
+    fields.push(`threshold_temp = $${values.length}`);
+    mqttPayload.THRESHOLD_TEMP = THRESHOLD_TEMP;
+  }
+  if (THRESHOLD_GAS !== undefined) {
+    values.push(THRESHOLD_GAS);
+    fields.push(`threshold_gas = $${values.length}`);
+    mqttPayload.THRESHOLD_GAS = THRESHOLD_GAS;
+  }
+  if (BUZZER_ALARM_ON !== undefined) {
+    values.push(BUZZER_ALARM_ON);
+    fields.push(`buzzer_alarm_on = $${values.length}`);
+    mqttPayload.BUZZER_ALARM_ON = BUZZER_ALARM_ON;
+  }
+
+  return { fields, values, mqttPayload };
+};
+
 export const updateDeviceConfigHTTP = async (req, res, mqttClient) => {
   try {
+    const validation = validateDeviceConfigPayload(req.body);
+    if (!validation.valid) {
+      return res.status(400).json({ success: false, message: validation.reason });
+    }
+
     const { deviceId, THRESHOLD_TEMP, THRESHOLD_GAS, BUZZER_ALARM_ON } = req.body;
-
-    if (!deviceId) {
-      return res.status(400).json({ success: false, message: 'Device ID must be field!!' });
-    }
-
-    const fields = [];
-    const values = [];
-    const mqttPayload = {};
-
-    if (THRESHOLD_TEMP !== undefined) {
-      values.push(THRESHOLD_TEMP);
-      fields.push(`threshold_temp = $${values.length}`);
-      mqttPayload.THRESHOLD_TEMP = THRESHOLD_TEMP;
-    }
-    if (THRESHOLD_GAS !== undefined) {
-      values.push(THRESHOLD_GAS);
-      fields.push(`threshold_gas = $${values.length}`);
-      mqttPayload.THRESHOLD_GAS = THRESHOLD_GAS;
-    }
-    if (BUZZER_ALARM_ON !== undefined) {
-      values.push(BUZZER_ALARM_ON);
-      fields.push(`buzzer_alarm_on = $${values.length}`);
-      mqttPayload.BUZZER_ALARM_ON = BUZZER_ALARM_ON;
-    }
-
-    if (fields.length === 0) {
-      return res.status(400).json({ success: false, message: 'No configuration fields provided!' });
-    }
+    const { fields, values, mqttPayload } = buildConfigUpdate({
+      THRESHOLD_TEMP,
+      THRESHOLD_GAS,
+      BUZZER_ALARM_ON
+    });
 
     values.push(deviceId);
     const { rows } = await pool.query(
@@ -192,14 +199,13 @@ export const updateDeviceConfigHTTP = async (req, res, mqttClient) => {
 export const updateDeviceStatus = async (statusPayload, io) => {
   try {
     const isOnline = statusPayload.status === 'online';
-    const query = isOnline
-      ? 'UPDATE devices SET status = $1, updated_at = NOW() WHERE device_id = $2'
-      : 'UPDATE devices SET status = $1, last_seen = NOW(), updated_at = NOW() WHERE device_id = $2';
 
-    await pool.query(query, [isOnline, statusPayload.deviceId]);
+    await pool.query(
+      'UPDATE devices SET status = $1, last_seen = NOW(), updated_at = NOW() WHERE device_id = $2',
+      [isOnline, statusPayload.deviceId]
+    );
 
     io.to(statusPayload.deviceId).emit('device-status', statusPayload);
-    console.log(`[DeviceController] Broadcasted status to room ${statusPayload.deviceId}:`, statusPayload);
   } catch (err) {
     console.error('[DeviceController] Failed to broadcast status:', err);
   }
@@ -207,29 +213,18 @@ export const updateDeviceStatus = async (statusPayload, io) => {
 
 export const updateDeviceConfigSocket = async (data, mqttClient) => {
   try {
+    const validation = validateDeviceConfigPayload(data);
+    if (!validation.valid) {
+      logTraffic('IN', 'WS', 'update-device-config:invalid', { reason: validation.reason, data });
+      return;
+    }
+
     const { deviceId, THRESHOLD_TEMP, THRESHOLD_GAS, BUZZER_ALARM_ON } = data;
-
-    const fields = [];
-    const values = [];
-    const mqttPayload = {};
-
-    if (THRESHOLD_TEMP !== undefined) {
-      values.push(THRESHOLD_TEMP);
-      fields.push(`threshold_temp = $${values.length}`);
-      mqttPayload.THRESHOLD_TEMP = THRESHOLD_TEMP;
-    }
-    if (THRESHOLD_GAS !== undefined) {
-      values.push(THRESHOLD_GAS);
-      fields.push(`threshold_gas = $${values.length}`);
-      mqttPayload.THRESHOLD_GAS = THRESHOLD_GAS;
-    }
-    if (BUZZER_ALARM_ON !== undefined) {
-      values.push(BUZZER_ALARM_ON);
-      fields.push(`buzzer_alarm_on = $${values.length}`);
-      mqttPayload.BUZZER_ALARM_ON = BUZZER_ALARM_ON;
-    }
-
-    if (fields.length === 0) return;
+    const { fields, values, mqttPayload } = buildConfigUpdate({
+      THRESHOLD_TEMP,
+      THRESHOLD_GAS,
+      BUZZER_ALARM_ON
+    });
 
     values.push(deviceId);
     await pool.query(
@@ -248,8 +243,7 @@ export const updateDeviceConfigSocket = async (data, mqttClient) => {
 
     const topic = `ruangsense-v2/device/${deviceId}/command`;
     mqttClient.publish(topic, JSON.stringify(mqttPayload), { qos: 1 });
-    console.log(`[Socket->Database->MQTT] Sukses sinkronisasi untuk device: ${deviceId}`);
   } catch (error) {
-    console.error('Gagal memproses update config via Socket:', error);
+    console.error('[updateDeviceConfigSocket]', error);
   }
 };

@@ -1,9 +1,7 @@
-import { ChartJSNodeCanvas } from 'chartjs-node-canvas';
-import whatsappWeb from 'whatsapp-web.js';
+import axios from 'axios';
 import { pool } from '../config/db.js';
 
-const { MessageMedia } = whatsappWeb;
-const chartJSNodeCanvas = new ChartJSNodeCanvas({ width: 800, height: 500 });
+const QUICKCHART_URL = 'https://quickchart.io/chart';
 
 const getBucketExpr = (interval) => {
   if (interval === '6h') {
@@ -57,9 +55,9 @@ export const handleCombineChart = async (deviceId, totalDays, interval) => {
       return formatTanggal;
     });
 
-    const dataSuhu = logs.map((log) => (log.avgTemp != null ? Number(log.avgTemp).toFixed(1) : null));
-    const dataKelembapan = logs.map((log) => (log.avgHumid != null ? Number(log.avgHumid).toFixed(1) : null));
-    const dataGas = logs.map((log) => (log.avgGas != null ? Math.round(Number(log.avgGas)) : null));
+    const dataSuhu = logs.map((log) => (log.avgTemp != null ? Number(log.avgTemp.toFixed(1)) : null));
+    const dataKelembapan = logs.map((log) => (log.avgHumid != null ? Number(log.avgHumid.toFixed(1)) : null));
+    const dataGas = logs.map((log) => (log.avgGas != null ? Math.round(log.avgGas) : null));
 
     const configuration = {
       type: 'line',
@@ -96,7 +94,6 @@ export const handleCombineChart = async (deviceId, totalDays, interval) => {
         ]
       },
       options: {
-        responsive: false,
         scales: {
           yTemp: {
             type: 'linear',
@@ -115,26 +112,40 @@ export const handleCombineChart = async (deviceId, totalDays, interval) => {
             position: 'right',
             title: { display: true, text: 'Gas (PPM)', color: 'rgb(75, 192, 192)' },
             grid: { drawOnChartArea: false },
-            stack: 'demo',
             offset: true
           }
         }
       }
     };
 
-    const imageBuffer = await chartJSNodeCanvas.renderToBuffer(configuration);
-    const media = new MessageMedia('image/png', imageBuffer.toString('base64'), 'grafik-monitoring.png');
+    const response = await axios.post(
+      QUICKCHART_URL,
+      {
+        version: '4',
+        width: 800,
+        height: 500,
+        backgroundColor: 'white',
+        format: 'png',
+        chart: configuration
+      },
+      {
+        responseType: 'arraybuffer',
+        timeout: 15000
+      }
+    );
+
+    const imageBuffer = Buffer.from(response.data);
 
     let infoRentang = `${totalDaysParsed} Hari Terakhir`;
     if (totalDaysParsed % 30 === 0) infoRentang = `${totalDaysParsed / 30} Bulan Terakhir`;
     if (totalDaysParsed % 7 === 0 && totalDaysParsed < 30) infoRentang = `${totalDaysParsed / 7} Minggu Terakhir`;
 
     return {
-      media,
+      imageBuffer,
       caption: `📊 *Grafik Analisis Multivariabel*\n━━━━━━━━━━━━━━━━━━\n🆔 ID Device : *${deviceId}*\n📅 Periode    : *${infoRentang}*\n📈 Kompresi   : Rata-rata per *${interval === '1h' ? 'Jam' : interval === '6h' ? '6 Jam' : 'Hari'}*`
     };
   } catch (err) {
     console.error('[handleCombineChart Error]:', err.message);
-    return '❌ Gagal memproses grafik langsung dari database. Silakan coba beberapa saat lagi.';
+    return '❌ Gagal memproses grafik dari database. Silakan coba beberapa saat lagi.';
   }
 };

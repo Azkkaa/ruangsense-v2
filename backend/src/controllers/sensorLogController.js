@@ -46,6 +46,11 @@ export const createSensorLogData = async (deviceId, data, io) => {
     );
     const newData = rows[0];
 
+    await pool.query(
+      'UPDATE devices SET last_seen = NOW(), updated_at = NOW() WHERE device_id = $1',
+      [deviceId]
+    );
+
     const payload = {
       temp,
       temp_status: status.temp_status,
@@ -57,35 +62,9 @@ export const createSensorLogData = async (deviceId, data, io) => {
     };
 
     io.to(deviceId).emit('device-data', payload);
-    console.log(`[IoT Data] Broadcasted data to room ${deviceId}:`, payload);
     return { success: true, status, data: newData };
   } catch (err) {
-    console.error('[SensorLogController] Error failed to process data:', err);
-  }
-};
-
-export const createSensorLogDataHttp = async (req, res) => {
-  try {
-    const { deviceId, temp, humid, gas } = req.body;
-    const status = classifySensorData({ temp, humid, gas });
-
-    const { rows } = await pool.query(
-      `INSERT INTO sensor_logs (device_id, temp, temp_status, humid, humid_status, gas, gas_status)
-       VALUES ($1, $2, $3, $4, $5, $6, $7)
-       RETURNING id, device_id, temp, humid, gas, temp_status, humid_status, gas_status, created_at AS "createdAt"`,
-      [deviceId, temp, status.temp_status, humid, status.humid_status, gas, status.gas_status]
-    );
-
-    return res.status(201).json({
-      success: true,
-      data: rows[0]
-    });
-  } catch (err) {
-    return res.status(500).json({
-      success: false,
-      message: 'Internal Server Error!!',
-      error: err.message
-    });
+    console.error('[SensorLogController] Failed to process data:', err);
   }
 };
 

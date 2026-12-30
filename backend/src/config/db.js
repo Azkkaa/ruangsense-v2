@@ -1,4 +1,5 @@
 import pg from 'pg';
+import { logTraffic } from '../utils/logger.js';
 
 const { Pool } = pg;
 
@@ -13,9 +14,9 @@ export const connectDB = async () => {
     const client = await pool.connect();
     await client.query('SELECT 1');
     client.release();
-    console.log('[DB] Connected to PostgreSQL');
+    logTraffic('OUT', 'DB', 'connected', { status: 'ok' });
   } catch (err) {
-    console.error('[DB] Connection failed:', err);
+    logTraffic('OUT', 'DB', 'connection_failed', { error: err.message });
     process.exit(1);
   }
 };

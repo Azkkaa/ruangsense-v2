@@ -1,11 +1,9 @@
-import express from 'express'
-import { createSensorLogDataHttp, getSensorLogData, getTypeMonitoring } from '../controllers/sensorLogController.js'
+import express from 'express';
+import { getSensorLogData, getTypeMonitoring } from '../controllers/sensorLogController.js';
 
-const router = express.Router()
+const router = express.Router();
 
-router.get('/:deviceId', getSensorLogData)
-router.get('/:deviceId/:command', getTypeMonitoring)
-
-// router.post('/create', createSensorLogDataHttp)
+router.get('/:deviceId', getSensorLogData);
+router.get('/:deviceId/:command', getTypeMonitoring);
 
 export default router;
