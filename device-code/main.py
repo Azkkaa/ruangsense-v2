@@ -4,9 +4,12 @@ from mqtt_config import Topic
 from device_id import DEVICE_ID
 import asyncio
 import dht
+import gc
 import ujson
 import machine
 import time
+
+MAX_PUBLISH_FAILS = 5
 
 client = None
 t = Topic(device_id=DEVICE_ID)
@@ -22,91 +25,108 @@ config_data = load_config()
 reset_active = False
 sensor_ready = False
 
+led = Pin(2, Pin.OUT, value=0)
+reset_btn = Pin(4, Pin.IN, Pin.PULL_UP)
+
+
 def setup_sensor():
-  dht_pin = 15
-  mq2_pin = 34
+  dht_sensor = dht.DHT22(Pin(15))
+  mq2_sensor = ADC(Pin(34))
+  mq2_sensor.atten(ADC.ATTN_11DB)
+  return dht_sensor, mq2_sensor
 
-  dhtSensor = dht.DHT22(Pin(dht_pin))
-  mq2Sensor = ADC(Pin(mq2_pin))
-  mq2Sensor.atten(ADC.ATTN_11DB)
 
-  class Sensor:
-    def __init__(self, dhtSensor, mq2Sensor):
-      self.dhtSensor = dhtSensor
-      self.mq2Sensor = mq2Sensor
+def is_valid_number(val):
+  return isinstance(val, (int, float)) and not isinstance(val, bool)
 
-  if dhtSensor and mq2Sensor:
-    return Sensor(dhtSensor=dhtSensor, mq2Sensor=mq2Sensor)
-  else:
-    return False
+
+def reconnect_mqtt():
+  global client
+  if client is not None:
+    try:
+      client.disconnect()
+    except Exception:
+      pass
+    client = None
+
+  gc.collect()
+  new_client = setup_mqtt()
+  new_client.set_callback(mqtt_callback)
+  new_client.connect()
+  new_client.publish(t.status, b"online", retain=True)
+  new_client.subscribe(t.command)
+  client = new_client
+
 
 def mqtt_callback(topic, msg):
   global config_data
-  print(f"[MQTT Recv] Topik: {topic.decode()} | Pesan: {msg.decode()}")
-
   try:
-    data = ujson.loads(msg.decode())
-    updated = False
-    keys_to_check = [ 
-      "THRESHOLD_GAS", 
-      "THRESHOLD_TEMP", 
-      "BUZZER_ALARM_ON"
-    ]
+    try:
+      data = ujson.loads(msg)
+    except ValueError:
+      print("[MQTT Callback] Invalid JSON payload")
+      return
 
-    for key in keys_to_check:
-      if key in data:
-        config_data[key] = data[key]
+    if not isinstance(data, dict):
+      print("[MQTT Callback] Payload must be a JSON object")
+      return
+
+    updated = False
+
+    if "THRESHOLD_TEMP" in data:
+      val = data["THRESHOLD_TEMP"]
+      if is_valid_number(val) and 0 <= val <= 100:
+        config_data["THRESHOLD_TEMP"] = val
         updated = True
-        print(f"[Config] {key} diperbarui menjadi: {data[key]}")
+      else:
+        print("[Config] Rejected THRESHOLD_TEMP:", val)
+
+    if "THRESHOLD_GAS" in data:
+      val = data["THRESHOLD_GAS"]
+      if is_valid_number(val) and val >= 0:
+        config_data["THRESHOLD_GAS"] = val
+        updated = True
+      else:
+        print("[Config] Rejected THRESHOLD_GAS:", val)
+
+    if "BUZZER_ALARM_ON" in data:
+      val = data["BUZZER_ALARM_ON"]
+      if isinstance(val, bool):
+        config_data["BUZZER_ALARM_ON"] = val
+        updated = True
+      else:
+        print("[Config] Rejected BUZZER_ALARM_ON:", val)
 
     if updated:
       with open("config.json", "w") as f:
         ujson.dump(config_data, f)
-      print("[Config] config.json berhasil diperbarui secara lokal!")
+      print("[Config] Updated config.json")
   except Exception as e:
-      print("[MQTT Callback] Gagal memproses perintah config:", e)
+    print("[MQTT Callback] Error:", e)
+  finally:
+    gc.collect()
+
 
 async def mqtt_listener():
-  global client
-
   while True:
     if client is not None:
       try:
         client.check_msg()
-
       except OSError as e:
         print("[MQTT] Listener error:", e)
-
         try:
-          print("[MQTT] Recreating MQTT client...")
-
-          try:
-            client.disconnect()
-          except Exception:
-            pass
-
-          client = setup_mqtt()
-          client.set_callback(mqtt_callback)
-          client.connect()
-          client.publish(t.status, b"online", retain=True)
-          client.subscribe(t.command)
-
-          print("[MQTT] Reconnected and subscribed again.")
-
+          reconnect_mqtt()
+          print("[MQTT] Reconnected")
         except Exception as reconnect_err:
           print("[MQTT] Reconnect failed:", reconnect_err)
-
+        gc.collect()
       except Exception as e:
         print("[MQTT] Unexpected error:", repr(e))
-
     await asyncio.sleep(1)
 
-async def read_sensor (sensor, oled, baseline):
-  global sensor_ready
 
-  if not sensor:
-    print("Failed to connect sensor. check the connection!!")
-    return
+async def read_sensor(dht_sensor, mq2_sensor, oled, baseline):
+  global sensor_ready
 
   if oled:
     oled.fill(0)
@@ -115,76 +135,84 @@ async def read_sensor (sensor, oled, baseline):
     oled.show()
     await asyncio.sleep(2)
 
+  last_display = None
+
   while True:
     try:
-      # Read DHT
       try:
-        sensor.dhtSensor.measure()
-        payload['temp'] = round(sensor.dhtSensor.temperature(), 2)
-        payload['humid'] = round(sensor.dhtSensor.humidity(), 2)
+        dht_sensor.measure()
+        payload["temp"] = round(dht_sensor.temperature(), 2)
+        payload["humid"] = round(dht_sensor.humidity(), 2)
       except Exception as dht_err:
-        print(f"[Warn] Failed to read DHT sensor: {dht_err}")
-        payload['temp'] = payload.get('temp', 0)
-        payload['humid'] = payload.get('humid', 0)
+        print("[Warn] DHT read failed:", dht_err)
 
-      # Read MQ2
-      raw_val = sensor.mq2Sensor.read()
-      payload['gas'] = round(count_ppm(raw_val, baseline), 1)
-
+      payload["gas"] = round(count_ppm(mq2_sensor.read(), baseline), 1)
       sensor_ready = True
 
-      if oled and not reset_active:
-        oled.fill(0)
-        oled.text("-- RuangSense --", 0, 0)
-        oled.text(f"Temp : {payload['temp']} C", 0, 20)
-        oled.text(f"Humid: {int(payload['humid'])} %", 0, 36)
-        oled.text(f"Gas  : {payload['gas']} ppm", 0, 52)
-        oled.show()
-
-      print(f"[DHT] Temperature: {payload['temp']}°C | Humidity: {payload['humid']}%")
-      print(f"[MQ-2] Concentration: {payload['gas']} ppm")
+      if oled:
+        if reset_active:
+          last_display = None
+        else:
+          current = (payload["temp"], int(payload["humid"]), payload["gas"])
+          if current != last_display:
+            oled.fill(0)
+            oled.text("-- RuangSense --", 0, 0)
+            oled.text("Temp : {} C".format(current[0]), 0, 20)
+            oled.text("Humid: {} %".format(current[1]), 0, 36)
+            oled.text("Gas  : {} ppm".format(current[2]), 0, 52)
+            oled.show()
+            last_display = current
     except Exception as e:
-      print(f"Failed to read full sensor!! Error:{e}")
+      print("[Sensor] Read error:", e)
     await asyncio.sleep(2)
 
+
 async def send_telementry_sensor():
-  global sensor_ready
+  fail_count = 0
+
   while True:
     if not sensor_ready:
       await asyncio.sleep(0.5)
       continue
 
-    if client is not None:
+    try:
+      if client is None:
+        reconnect_mqtt()
+      json_payload = ujson.dumps(payload).encode()
+      client.publish(t.sensor_data, json_payload)
+      json_payload = None
+      fail_count = 0
+      gc.collect()
+    except Exception as e:
+      fail_count += 1
+      print("[Telemetry] Publish failed ({}/{}): {}".format(fail_count, MAX_PUBLISH_FAILS, e))
       try:
-        sensor_payload = {
-            "device_id": payload["device_id"],
-            "temp": payload["temp"],
-            "humid": payload["humid"],
-            "gas": payload["gas"]
-        }
-        print("[Telemetry] Sending sensor data:", sensor_payload)
-        
-        json_payload = ujson.dumps(sensor_payload).encode()
-        client.publish(t.sensor_data, json_payload)
-      except Exception as e:
-        print("Failed to send sensor data:", e)
-        await asyncio.sleep(2)
+        reconnect_mqtt()
+        print("[Telemetry] MQTT reconnected")
+      except Exception as reconnect_err:
+        print("[Telemetry] Reconnect failed:", reconnect_err)
+
+      gc.collect()
+      if fail_count >= MAX_PUBLISH_FAILS:
+        print("[Telemetry] Max publish retries reached, rebooting...")
+        await asyncio.sleep(1)
         machine.reset()
+
     await asyncio.sleep(8)
+
 
 async def buzzer_control():
   buzzer = Pin(14, Pin.OUT)
   buzzer.value(1)
 
   while True:
-    th_gas = config_data.get("THRESHOLD_GAS", 10)
-    th_temp = config_data.get("THRESHOLD_TEMP", 34)
-    is_buzzer_on = config_data.get("BUZZER_ALARM_ON", True)
-
-    if not is_buzzer_on:
+    if not config_data.get("BUZZER_ALARM_ON", True):
       buzzer.value(1)
       await asyncio.sleep(1)
       continue
+
+    th_gas = config_data.get("THRESHOLD_GAS", 10)
+    th_temp = config_data.get("THRESHOLD_TEMP", 34)
 
     if payload["gas"] > th_gas or payload["temp"] > th_temp:
       buzzer.value(0)
@@ -195,84 +223,64 @@ async def buzzer_control():
       buzzer.value(1)
       await asyncio.sleep(1)
 
-led = Pin(2, Pin.OUT, value=0)
-reset_btn = Pin(4, Pin.IN, Pin.PULL_UP)
 
 async def check_reset_button(oled):
   global reset_active
   press_duration = 0
+
   while True:
     if reset_btn.value() == 0:
       reset_active = True
       press_duration += 1
-      print(f"[RESET DETECTED] Button has been press: {press_duration} second(s)...")
       led.value(not led.value())
       if oled:
         oled.fill(0)
         oled.text("== RESET MODE ==", 0, 0)
         oled.text("Hold button...", 0, 24)
-        oled.text(f"Reset in: {press_duration}s", 0, 44)
+        oled.text("Reset in: {}s".format(press_duration), 0, 44)
         oled.show()
 
       if press_duration >= 3:
         reset_to_factory(led, oled)
-    else:
-      if press_duration > 0:
-        press_duration = 0
-        reset_active = False
-        led.value(0)
-        print("[RESET CANCELLED] Button released before 3 seconds.")
-        if oled:
-          oled.fill(0)
-          oled.show()
+    elif press_duration > 0:
+      press_duration = 0
+      reset_active = False
+      led.value(0)
+      if oled:
+        oled.fill(0)
+        oled.show()
     await asyncio.sleep(1)
+
 
 def calibrate_mq2_baseline(mq2_adc, samples=30, delay=0.2):
   total = 0
-
   for _ in range(samples):
     total += mq2_adc.read()
     time.sleep(delay)
-
   baseline = total / samples
-  print("Baseline MQ-2:", baseline)
+  print("[MQ-2] Baseline:", baseline)
   return baseline
 
+
 async def main():
-  global client
-
-  print("--- RuangSense v2: Monitoring System ---")
-
   oled = setup_lcd()
-  sensor = setup_sensor()
-  
-  if not sensor:
-    print("Failed to setup sensor!")
-    return
+  dht_sensor, mq2_sensor = setup_sensor()
 
-  # print("[MQ-2] Warming up for 3 minutes...")
   if oled:
     oled.fill(0)
     oled.text("System OK!", 0, 0)
     oled.show()
     await asyncio.sleep(1)
 
-  # await asyncio.sleep(180)
+  baseline = calibrate_mq2_baseline(mq2_sensor, samples=30, delay=0.2)
 
-  print("[MQ-2] Calibrating baseline...")
-  baseline = calibrate_mq2_baseline(sensor.mq2Sensor, samples=30, delay=0.2)
   try:
-    client = setup_mqtt()
-    client.set_callback(mqtt_callback)
-    client.connect()
-    print("[MQTT] Connected to Broker!")
-    client.publish(t.status, b"online", retain=True)
-
-    client.subscribe(t.command)
-    print(f"[MQTT] Subscribe to {t.command.decode()}")
+    reconnect_mqtt()
+    print("[MQTT] Connected and subscribed")
+    gc.collect()
 
     await asyncio.gather(
-      read_sensor(sensor, oled, baseline),
+      read_sensor(dht_sensor, mq2_sensor, oled, baseline),
       buzzer_control(),
       mqtt_listener(),
       send_telementry_sensor(),
@@ -281,7 +289,7 @@ async def main():
   except asyncio.CancelledError:
     print("Tasks cancelled.")
   except Exception as e:
-    print("Error:", e)
+    print("[Main] Error:", e)
   finally:
     if client is not None:
       try:
@@ -289,6 +297,8 @@ async def main():
         client.disconnect()
       except Exception:
         pass
+    gc.collect()
+
 
 try:
   asyncio.run(main())
